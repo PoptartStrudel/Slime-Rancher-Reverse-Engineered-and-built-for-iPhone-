@@ -1,0 +1,98 @@
+name: iPhone stability test 2
+on:
+  workflow_dispatch:
+    inputs:
+      free_only:
+        description: 'I verified available included usage and a zero-dollar spending stop or no payment method'
+        type: boolean
+        required: true
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: iphone-build
+  cancel-in-progress: false
+jobs:
+  iphone:
+    if: github.event.repository.private && github.repository_owner == github.actor && inputs.free_only
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: 0ae68f89915a27198768c6a29adcbcef7d26384e9c5bf3ded8b415075972a6e2
+    steps:
+      - name: Check privacy and fetch the pinned Unity export
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh repo view "$GH_REPO" --json visibility --jq .visibility)" = PRIVATE
+          gh release download source-v2 --pattern Test2.zip
+          printf '%s  Test2.zip\n' '71ed26c9471d3c9be77fc1c54db5a688753676d2936932ec034cba58a7b21d19' | shasum -a 256 -c -
+          gh release download source-v1 --pattern Ranch-iOS-Source.zip
+          printf '%s  Ranch-iOS-Source.zip\n' "$SOURCE_SHA" | shasum -a 256 -c -
+      - name: Check tools and project
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          unzip -q Ranch-iOS-Source.zip
+          rm -- 'iOS/Il2CppOutputProject/Source/il2cppOutput/Symbols/LineNumberMappings.json'
+          rm -- 'iOS/Il2CppOutputProject/Source/il2cppOutput/Symbols/il2cppFileRoot.txt'
+          rm -- 'iOS/lzma'
+          rm -- 'iOS/usymtool'
+          rm -- 'iOS/usymtoolarm64'
+          unzip -oq Test2.zip
+          tail -c +809067 iOS/Data/sharedassets3.assets >> prefix2.bin
+          printf '%s  prefix2.bin\n' '441c0ac6ef13b32b9cc0c54adda641f0b7408c50ae6ca8535e24f8e08765f7ce' | shasum -a 256 -c -
+          mv prefix2.bin iOS/Data/sharedassets3.assets
+          test -s iOS/Libraries/Plugins/iOS/RanchMemory.mm
+          cd iOS
+          test -f Unity-iPhone.xcodeproj/project.pbxproj
+          test -x process_symbols.sh
+          test -x Il2CppOutputProject/IL2CPP/build/deploy_arm64/il2cpp
+          for n in 0 1 2 3; do test -s "Data/level$n"; done
+          test ! -e Data/Raw/Win64RanchShaders.bundle
+          plutil -lint Info.plist
+          df -h .
+      - name: Compile and link the iPhone application
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd iOS
+          xcodebuild -project Unity-iPhone.xcodeproj -scheme Unity-iPhone \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/RanchDerived" -jobs 2 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO -quiet build
+      - name: Verify the compiled application and package it for personal signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=("$RUNNER_TEMP/RanchDerived/Build/Products/Release-iphoneos/"*.app)
+          test "${#apps[@]}" -eq 1
+          app="${apps[0]}"
+          binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
+          test -n "$binary"
+          xcrun lipo "$app/$binary" -verify_arch arm64
+          xcrun lipo "$app/Frameworks/UnityFramework.framework/UnityFramework" -verify_arch arm64
+          for n in 0 1 2 3; do test -s "$app/Data/level$n"; done
+          mkdir Payload
+          ditto "$app" "Payload/$(basename "$app")"
+          /usr/bin/zip -qry -y Ranch-Test2.ipa Payload
+          unzip -tq Ranch-Test2.ipa
+          test "$(stat -f %z Ranch-Test2.ipa)" -lt 2147483648
+          shasum -a 256 Ranch-Test2.ipa > Ranch-Test2.sha256
+      - name: Return the unsigned IPA to this private repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh repo view "$GH_REPO" --json visibility --jq .visibility)" = PRIVATE
+          gh release create "iphone-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" Ranch-Test2.ipa Ranch-Test2.sha256 \
+            --target "$GITHUB_SHA" --prerelease --title "iPhone test $GITHUB_RUN_NUMBER" \
+            --notes "Unsigned device build. Sign locally on your own computer before testing. No Apple sign-in is used by this workflow."
